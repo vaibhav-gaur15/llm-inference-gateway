@@ -86,7 +86,39 @@ Request path, in order:
 
 <!-- Filled from the CI "Load test (streaming)" job. Never estimated. -->
 
-_Results from CI go here._
+Setup: one GitHub-hosted runner runs everything in Docker Compose: the load generator, the gateway
+(limited to 1 CPU / 512 MB), three mock replicas, Postgres and Redis. 32 concurrent streaming clients,
+60 s, `max_tokens=64`. `replica-c` is faulty on purpose: 10% of its requests return 500 before the first
+token, and 2% break mid-stream.
+
+| | run 1 (`7afb0a4`) | run 2 (`840100a`) |
+|---|---|---|
+| requests / rps | 3,418 / 56.5 | 3,831 / 63.3 |
+| output tokens/s | 2,655 | 2,983 |
+| error rate (all mid-stream) | 0.73% | 0.68% |
+| client TTFT p50 / p95 / p99 | 50.9 / 309.6 / 409.5 ms | 20.6 / 50.6 / 108.4 ms |
+| client total p50 / p95 | 564.8 / 779.7 ms | 506.3 / 655.2 ms |
+| retries before first token | 120 | 164 |
+| circuit breakers open at end | 0 | 0 |
+
+How to read these numbers:
+
+- **Every error is a mid-stream break on the faulty replica.** All 500s happened before the first token,
+  so the gateway retried them on another replica, and the client never saw them. A stream that already
+  sent tokens is not retried, because the client already has part of the answer. The gateway closes
+  it with an SSE error event.
+- **The same code gave a 6× different TTFT p95 between runs.** Run 2 also exported the gateway's own
+  histograms. Every replica acquisition waited under 1 ms (3,995 acquisitions = 3,831 requests + 164
+  retries). 94% of the gateway-measured TTFTs were ≤ 25 ms, and all were ≤ 100 ms. So the run-1 tail
+  was not gateway queueing. The likely cause is CPU contention on the shared runner, which runs the load generator
+  and six containers. Run 1 did not export these histograms, so it does not prove this.
+- The CI gate is TTFT p95 < 500 ms and error rate < 1%. It catches real regressions, and a noisy runner
+  does not make it fail.
+- In both runs, no usage row was dropped and the budget never failed open. In run 1, 3,398 usage rows
+  were written to Postgres, with 160,297 completion tokens.
+
+These numbers come from a mock model. They measure the gateway's overhead and failure handling, not
+inference speed.
 
 ## Run it
 

@@ -96,6 +96,10 @@ jobs:
               | sed -E 's/.*le="([^"]+)".* ([0-9.e+]+)$/\1:\2/' | tr '\n' ' ' \
               | sed "s/^/::notice title=${h} (le:count)::/"; echo
           done || true
+      - name: Usage rows written
+        if: always()
+        run: |
+          # Own step: GitHub keeps at most 10 notices per step.
           docker compose exec -T postgres psql -U gateway -tAc \
             "select '::notice title=usage rows::' || count(*) || ' rows, ' || coalesce(sum(completion_tokens),0) || ' completion tokens' from usage_records" || true
       - name: Logs on failure
