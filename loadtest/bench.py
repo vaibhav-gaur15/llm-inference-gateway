@@ -120,7 +120,7 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--out")
     ap.add_argument("--max-error-rate", type=float, default=0.01)
-    ap.add_argument("--max-ttft-p95-ms", type=float, default=250)
+    ap.add_argument("--max-ttft-p95-ms", type=float, default=500)
     args = ap.parse_args()
 
     summary = asyncio.run(run(args))

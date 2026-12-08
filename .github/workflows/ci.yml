@@ -89,6 +89,13 @@ jobs:
         run: |
           curl -s localhost:8000/metrics | grep -E '^gateway_(requests_total|upstream_retries_total|replica_breaker_open|budget_fail_open_total|usage_dropped_total)' \
             | sed 's/^/::notice title=gateway metric::/' || true
+          # Cumulative histogram buckets measured inside the gateway, one line per histogram,
+          # to tell gateway queueing apart from load-generator/runner contention.
+          for h in gateway_ttft_seconds gateway_queue_wait_seconds; do
+            curl -s localhost:8000/metrics | grep "^${h}_bucket" \
+              | sed -E 's/.*le="([^"]+)".* ([0-9.e+]+)$/\1:\2/' | tr '\n' ' ' \
+              | sed "s/^/::notice title=${h} (le:count)::/"; echo
+          done || true
           docker compose exec -T postgres psql -U gateway -tAc \
             "select '::notice title=usage rows::' || count(*) || ' rows, ' || coalesce(sum(completion_tokens),0) || ' completion tokens' from usage_records" || true
       - name: Logs on failure
