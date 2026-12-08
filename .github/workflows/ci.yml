@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check . && ruff format --check .
+      # Unit + API tests, and the Postgres tests (the runner has Docker, so nothing is skipped).
+      - run: pytest -v -rs --junitxml=test-results.xml
+      - name: Report failing tests as annotations
+        if: failure()
+        run: |
+          python - <<'EOF'
+          import xml.etree.ElementTree as ET
+          for case in ET.parse("test-results.xml").iter("testcase"):
+              for bad in list(case.iter("failure")) + list(case.iter("error")):
+                  msg = (bad.get("message") or "")[:400].replace("%", "%25").replace("\n", "%0A")
+                  print(f"::error title={case.get('classname')}.{case.get('name')}::{msg}")
+          EOF
+
+  load-test:
+    name: Load test (streaming)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Start the stack
+        run: docker compose up -d --build --wait gateway
+      - name: Create a tenant
+        run: |
+          KEY=$(docker compose exec -T gateway python -m gateway.cli create-tenant --name bench --tpm 100000000)
+          echo "::add-mask::$KEY"
+          echo "KEY=$KEY" >> "$GITHUB_ENV"
+      - name: Run the benchmark
+        run: |
+          pip install httpx
+          mkdir -p loadtest/results
+          python loadtest/bench.py --key "$KEY" --concurrency 32 --duration 60 --max-tokens 64 \
+            --out loadtest/results/summary.json
+      - name: Publish results
+        if: always()
+        run: |
+          f=loadtest/results/summary.json
+          [ -f "$f" ] || { echo "::warning title=bench results::no summary file"; exit 0; }
+          python - "$f" <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          s = json.load(open(sys.argv[1]))
+          print("### Streaming load test (GitHub runner; 3 mock replicas, one of them faulty)")
+          print("| metric | value |\n|---|---|")
+          for k in ("concurrency", "requests", "requests_per_s", "error_rate", "output_tokens_per_s"):
+              print(f"| {k} | {s[k]} |")
+          for k in ("ttft_ms", "total_ms"):
+              print(f"| {k} p50 / p95 / p99 | {s[k]['p50']} / {s[k]['p95']} / {s[k]['p99']} |")
+          EOF
+          python - "$f" <<'EOF'
+          import json, sys
+          s = json.load(open(sys.argv[1]))
+          t, d = s["ttft_ms"], s["total_ms"]
+          print(f"::notice title=bench results::requests={s['requests']} rps={s['requests_per_s']} "
+                f"errors={s['error_rate']} tok_per_s={s['output_tokens_per_s']} "
+                f"ttft_p50={t['p50']} ttft_p95={t['p95']} ttft_p99={t['p99']} "
+                f"total_p50={d['p50']} total_p95={d['p95']} statuses={s['statuses']}")
+          EOF
+      - name: Gateway metrics after the run
+        if: always()
+        run: |
+          curl -s localhost:8000/metrics | grep -E '^gateway_(requests_total|upstream_retries_total|replica_breaker_open|budget_fail_open_total|usage_dropped_total)' \
+            | sed 's/^/::notice title=gateway metric::/' || true
+          docker compose exec -T postgres psql -U gateway -tAc \
+            "select '::notice title=usage rows::' || count(*) || ' rows, ' || coalesce(sum(completion_tokens),0) || ' completion tokens' from usage_records" || true
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs gateway --tail 200
+      - if: always()
+        run: docker compose down -v
